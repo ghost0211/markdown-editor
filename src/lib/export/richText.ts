@@ -2,13 +2,26 @@ import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
 import remarkFrontmatter from 'remark-frontmatter';
+import remarkMath from 'remark-math';
 import remarkRehype from 'remark-rehype';
+import rehypeRaw from 'rehype-raw';
+import { remarkCjkFriendlyEmphasis } from '@/lib/remarkCjkFriendlyEmphasis';
 import { remarkExportHtmlBreaks } from '@/lib/export/remarkHtmlBreaks';
 import { rehypeXmdTypography, remarkXmdTypography } from '@/lib/remarkXmdTypography';
 import rehypeSanitize from 'rehype-sanitize';
 import rehypeStringify from 'rehype-stringify';
 import type { Element, Root } from 'hast';
 import { SANITIZE_SCHEMA } from '@/lib/export/htmlExporter';
+import { rehypeEmbedImages, toDataUrl, type ImageResolver } from '@/lib/export/embedImages';
+import { rasterizeMermaidToPng, type MermaidExportRenderer } from '@/lib/export/exportMermaid';
+import {
+  createExportSlotStore,
+  hydrateExportSlots,
+  rehypePreserveSafeDataImages,
+  rehypeRestoreSafeDataImages,
+  remarkExportRichBlocks,
+} from '@/lib/export/exportPipeline';
+import { hasPotentialMathSyntax } from '@/lib/largeDocument';
 import { remarkCallouts, type CalloutType } from '@/lib/remarkCallouts';
 import { remarkDropFrontMatter } from '@/lib/frontMatter';
 import { rehypeXmdAlignment, remarkXmdAlignment } from '@/lib/xmdAlignment';
@@ -32,17 +45,19 @@ export const INLINE_STYLES: Record<string, string> = {
   h6: 'font-size:0.95em;font-weight:700;margin:1em 0 0.4em;color:#64748b;',
   p: 'margin:0.8em 0;line-height:1.7;',
   blockquote: 'margin:1em 0;padding:0.6em 1em;border-left:4px solid #3b82f6;background:#f8fafc;color:#475569;',
-  pre: `margin:1em 0;padding:12px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;font-family:${MONO};font-size:13px;line-height:1.55;white-space:pre-wrap;word-break:break-all;`,
+  pre: `margin:1em 0;padding:12px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;font-family:${MONO};font-size:13px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;`,
   code: `font-family:${MONO};font-size:0.9em;background:#f1f5f9;padding:2px 5px;border-radius:4px;`,
   table: 'border-collapse:collapse;margin:1em 0;width:100%;',
   th: 'border:1px solid #cbd5e1;padding:6px 10px;background:#f1f5f9;font-weight:600;text-align:left;',
-  td: 'border:1px solid #cbd5e1;padding:6px 10px;',
+  td: 'border:1px solid #cbd5e1;padding:6px 10px;vertical-align:top;',
   ul: 'margin:0.8em 0;padding-left:1.6em;',
   ol: 'margin:0.8em 0;padding-left:1.6em;',
   li: 'margin:0.25em 0;',
   a: 'color:#2563eb;text-decoration:underline;',
-  img: 'max-width:100%;',
+  img: 'max-width:100%;height:auto;display:block;margin:0.8em auto;',
   hr: 'border:none;border-top:1px solid #cbd5e1;margin:1.5em 0;',
+  mark: 'background:#fef08a;padding:0 3px;',
+  kbd: `font-family:${MONO};font-size:0.85em;background:#f8fafc;border:1px solid #cbd5e1;border-radius:3px;padding:1px 5px;`,
 };
 
 const CALLOUT_PALETTE: Record<CalloutType, { border: string; bg: string; title: string }> = {
@@ -103,13 +118,32 @@ function rehypeInlineStyles() {
   return (tree: Root) => styleTree(tree);
 }
 
+export interface RichTextOptions {
+  resolveImage?: ImageResolver;
+  renderMermaid?: MermaidExportRenderer;
+}
+
 /** Sanitized HTML fragment of the document with every style inlined. */
-export async function buildRichTextHtml(markdown: string, lang?: string): Promise<string> {
-  const processed = await unified()
+export async function buildRichTextHtml(
+  markdown: string,
+  lang?: string,
+  options?: RichTextOptions
+): Promise<string> {
+  const store = createExportSlotStore();
+  const withMath = hasPotentialMathSyntax(markdown);
+
+  const remarkPipeline = unified()
     .use(remarkParse)
     .use(remarkGfm)
     .use(remarkFrontmatter, ['yaml', 'toml'])
-    .use(remarkDropFrontMatter)
+    .use(remarkDropFrontMatter);
+
+  if (withMath) {
+    remarkPipeline.use(remarkMath);
+  }
+
+  const processed = await remarkPipeline
+    .use(remarkCjkFriendlyEmphasis)
     .use(remarkCallouts, { lang })
     .use(remarkExportHtmlBreaks)
     .use(remarkXmdTypography)
@@ -117,17 +151,39 @@ export async function buildRichTextHtml(markdown: string, lang?: string): Promis
     .use(remarkXmdParagraph)
     .use(remarkXmdTable)
     .use(remarkXmdReview)
-    .use(remarkRehype)
+    .use(remarkExportRichBlocks, {
+      store,
+      enableMath: withMath,
+      mermaid: {
+        colorScheme: 'light',
+        renderer: options?.renderMermaid,
+        formatDiagram: async (rendered) => {
+          // Prefer PNG data URL so Word / mail / Feishu / WeChat clipboard paste renders reliably.
+          const png = await rasterizeMermaidToPng(rendered, { colorScheme: 'light' });
+          if (png) {
+            const src = toDataUrl(png.bytes, 'image/png');
+            return `<p style="margin:1em 0;text-align:center;"><img src="${src}" alt="Mermaid Diagram" style="max-width:100%;height:auto;"></p>`;
+          }
+          return `<div style="margin:1em 0;text-align:center;">${rendered.svg}</div>`;
+        },
+      },
+    })
+    .use(remarkRehype, { allowDangerousHtml: true })
+    .use(rehypeRaw)
+    .use(rehypePreserveSafeDataImages, store)
     .use(rehypeSanitize, SANITIZE_SCHEMA)
+    .use(rehypeRestoreSafeDataImages, store)
     .use(rehypeXmdTypography)
     .use(rehypeXmdAlignment)
     .use(rehypeXmdParagraph)
     .use(rehypeXmdTable)
+    .use(rehypeEmbedImages, { resolve: options?.resolveImage })
     .use(rehypeInlineStyles)
     .use(rehypeStringify)
     .process(markdown);
 
-  return `<div style="font-family:${FONT};font-size:15px;color:#1e293b;">${String(processed)}</div>`;
+  const hydrated = hydrateExportSlots(String(processed), store);
+  return `<div style="font-family:${FONT};font-size:15px;color:#1e293b;">${hydrated}</div>`;
 }
 
 /** Writes HTML (plus a plain-text fallback) to the system clipboard. */

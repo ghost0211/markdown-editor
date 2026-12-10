@@ -13,7 +13,7 @@ const MIME_BY_EXTENSION: Record<string, string> = {
 };
 
 /** Images larger than this stay referenced instead of bloating the HTML file. */
-export const MAX_EMBED_IMAGE_BYTES = 8 * 1024 * 1024;
+export const MAX_EMBED_IMAGE_BYTES = 16 * 1024 * 1024;
 
 export function mimeTypeForPath(path: string): string {
   const extension = path.split(/[?#]/)[0].split('.').pop()?.toLowerCase() ?? '';
@@ -86,6 +86,14 @@ export async function createLocalImageResolver(
     if (!path) return null;
     const bytes = await readBinaryFile(path);
     if (bytes.length > MAX_EMBED_IMAGE_BYTES) return null;
-    return toDataUrl(bytes, mimeTypeForPath(path));
+    const mime = mimeTypeForPath(path);
+    if (mime === 'image/svg+xml') {
+      const { sanitizeSvgMarkup } = await import('@/lib/export/exportMedia');
+      const raw = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+      const safe = sanitizeSvgMarkup(raw);
+      if (!/<svg\b/i.test(safe)) return null;
+      return toDataUrl(new TextEncoder().encode(safe), mime);
+    }
+    return toDataUrl(bytes, mime);
   };
 }

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 const MIN_PDF_SIZE: u64 = 64;
 const PDF_POLL_INTERVAL: Duration = Duration::from_millis(100);
-const PDF_MAX_WAIT_DURATION: Duration = Duration::from_secs(15);
+const PDF_MAX_WAIT_DURATION: Duration = Duration::from_secs(30);
 
 pub(crate) fn find_edge_binary() -> Option<PathBuf> {
     // 1. ProgramFiles(x86)

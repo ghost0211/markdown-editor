@@ -5,13 +5,15 @@ import {
   SANITIZE_SCHEMA,
   type HtmlRenderOptions,
 } from './htmlExporter';
+import { createLocalImageResolver } from './embedImages';
 import { validateExportStyle, type ExportStyle } from '../exportStyle';
 import { exportPdfFromHtml } from '../native';
 
 export { escapeHtml, SANITIZE_SCHEMA, type HtmlRenderOptions, exportMarkdownToHtml };
 
 /**
- * Builds standalone printable HTML with Chinese font support, A4 pagination, and security sanitization.
+ * Builds standalone printable HTML with Chinese font support, A4 pagination,
+ * Mermaid SVG rendering, MathML formulas, embedded images, and security sanitization.
  * Maintains full backward compatibility with previous call signatures.
  */
 export async function buildPrintableHtml(
@@ -29,6 +31,10 @@ export async function buildPrintableHtml(
 
 /**
  * Converts markdown directly to PDF file via printable HTML and headless browser backend.
+ *
+ * Always attempts to inline local relative images (on desktop) so the temporary
+ * HTML rendered by headless Edge does not depend on `file://` cross-directory
+ * access or path escaping quirks.
  *
  * PDF page numbers are delegated to Edge's native print header/footer because
  * Chromium/Edge do not expose reliable CSS page counters. Consequently:
@@ -57,9 +63,14 @@ export async function exportMarkdownToPdf(
       }
     : undefined;
 
+  const resolveImage = sourceFilePath
+    ? await createLocalImageResolver(sourceFilePath)
+    : undefined;
+
   const html = await buildPrintableHtml(markdown, title, {
     sourceFilePath,
     lang,
+    resolveImage,
     style: htmlStyle,
   });
   if (createNew) await exportPdfFromHtml(targetPath, html, normalizedStyle?.pageNumbers === true, true);

@@ -53,7 +53,12 @@ export async function runBatchExport(
       const style = (options.overrideDocumentTheme ? undefined : readXmdDocumentTheme(content)) ?? options.style;
       if (format === 'docx') {
         const { exportMarkdownToDocx } = await import('@/lib/export/docxExporter');
-        await writeNewExportFile(path, await exportMarkdownToDocx(content, source.title, language, style));
+        await writeNewExportFile(
+          path,
+          await exportMarkdownToDocx(content, source.title, language, style, {
+            sourceFilePath: source.path,
+          })
+        );
       } else if (format === 'pdf') {
         const { exportMarkdownToPdf } = await import('@/lib/export/pdfExporter');
         await exportMarkdownToPdf(content, source.title, path, source.path, language, style, true);

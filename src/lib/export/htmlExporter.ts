@@ -2,10 +2,13 @@ import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
 import remarkFrontmatter from 'remark-frontmatter';
+import remarkMath from 'remark-math';
+import { remarkCjkFriendlyEmphasis } from '@/lib/remarkCjkFriendlyEmphasis';
 import { remarkCallouts } from '@/lib/remarkCallouts';
 import { remarkDropFrontMatter } from '@/lib/frontMatter';
 import { rehypeEmbedImages, type ImageResolver } from '@/lib/export/embedImages';
 import remarkRehype from 'remark-rehype';
+import rehypeRaw from 'rehype-raw';
 import { remarkExportHtmlBreaks } from '@/lib/export/remarkHtmlBreaks';
 import { rehypeXmdTypography, remarkXmdTypography, XMD_TYPOGRAPHY_PROPERTIES } from '@/lib/remarkXmdTypography';
 import { readXmdDocumentTheme, remarkXmdLayout, XMD_PAGE_BREAK_CLASS } from '@/lib/xmdLayout';
@@ -13,11 +16,21 @@ import { rehypeXmdAlignment, remarkXmdAlignment } from '@/lib/xmdAlignment';
 import { rehypeXmdParagraph, remarkXmdParagraph } from '@/lib/xmdParagraph';
 import { rehypeXmdTable, remarkXmdTable } from '@/lib/xmdTable';
 import { remarkXmdReview } from '@/lib/xmdReview';
+import { hasPotentialMathSyntax } from '@/lib/largeDocument';
+import {
+  createExportSlotStore,
+  hydrateExportSlots,
+  rehypePreserveSafeDataImages,
+  rehypeRestoreSafeDataImages,
+  remarkExportRichBlocks,
+} from '@/lib/export/exportPipeline';
+import type { MermaidExportRenderer } from '@/lib/export/exportMermaid';
 import rehypeHighlight from 'rehype-highlight';
 import rehypeSanitize, { defaultSchema, Options as SanitizeSchema } from 'rehype-sanitize';
 import rehypeSlug from 'rehype-slug';
 import rehypeStringify from 'rehype-stringify';
 import { parseFragment, type DefaultTreeAdapterMap } from 'parse5';
+import type { Element, Root as HastRoot } from 'hast';
 import { writeHtmlFile } from '../native';
 import {
   DEFAULT_EXPORT_STYLE,
@@ -40,12 +53,17 @@ export function escapeHtml(str: string): string {
  * Custom sanitize schema extending GitHub default schema:
  * - Allows syntax highlighting spans and language code classes
  * - Allows task list checkbox inputs (disabled)
+ * - Allows safe inline semantic HTML tags (`mark`, `u`, `kbd`, `sub`, `sup`, `details`, `summary`)
  * - Restricts link protocols strictly to http, https, mailto (blocking javascript, file, data, vbscript)
- * - Restricts image source protocols strictly to http, https
- * - Strips dangerous tags: script, style, iframe, object, embed, form
+ * - Restricts image source protocols strictly to http, https (safe `data:image/*` URLs are validated
+ *   and restored around sanitization via `rehypePreserveSafeDataImages` / `rehypeRestoreSafeDataImages`)
+ * - Strips dangerous tags: script, style, iframe, object, embed, form, template
  */
 export const SANITIZE_SCHEMA: SanitizeSchema = {
   ...defaultSchema,
+  tagNames: Array.from(
+    new Set([...(defaultSchema.tagNames || []), 'mark', 'u'])
+  ),
   protocols: {
     ...defaultSchema.protocols,
     href: ['http', 'https', 'mailto'],
@@ -77,6 +95,13 @@ export const SANITIZE_SCHEMA: SanitizeSchema = {
     div: [...(defaultSchema.attributes?.div ?? []), ['className', XMD_PAGE_BREAK_CLASS]],
     th: [...(defaultSchema.attributes?.th || []), ['align', /^(left|center|right)$/i]],
     td: [...(defaultSchema.attributes?.td || []), ['align', /^(left|center|right)$/i]],
+    img: [
+      ...(defaultSchema.attributes?.img || []),
+      'width',
+      'height',
+      'alt',
+      'title',
+    ],
     a: [
       ...(defaultSchema.attributes?.a || []),
       'target',
@@ -86,7 +111,7 @@ export const SANITIZE_SCHEMA: SanitizeSchema = {
   // remark-rehype already prefixes footnote ids with "user-content-"; letting
   // the sanitizer add a second prefix broke every footnote link in the export.
   clobberPrefix: '',
-  strip: ['script', 'style', 'iframe', 'object', 'embed', 'form'],
+  strip: ['script', 'style', 'iframe', 'object', 'embed', 'form', 'template'],
 };
 
 export interface HtmlRenderOptions {
@@ -100,6 +125,8 @@ export interface HtmlRenderOptions {
   resolveImage?: ImageResolver;
   /** Optional validated export theme. Undefined keeps the legacy appearance. */
   style?: ExportStyle;
+  /** Optional Mermaid renderer override (primarily for tests / headless runners). */
+  renderMermaid?: MermaidExportRenderer;
 }
 
 /**
@@ -253,8 +280,64 @@ ${items}
 }
 
 /**
+ * Adds a `data-language` attribute onto `<code class="language-...">` inside `<pre>`
+ * so CSS can render a subtle language label without mutating `<pre><code>` markup.
+ */
+function rehypeCodeBlockLabels() {
+  const visit = (node: HastRoot | Element): void => {
+    for (const child of node.children) {
+      if (child.type !== 'element') continue;
+      if (child.tagName === 'pre') {
+        const codeEl = child.children.find(
+          (item): item is Element => item.type === 'element' && item.tagName === 'code'
+        );
+        if (codeEl) {
+          const rawClass: unknown = codeEl.properties?.className;
+          const classes = Array.isArray(rawClass)
+            ? rawClass.map(String)
+            : typeof rawClass === 'string'
+            ? rawClass.split(/\s+/)
+            : [];
+          for (const cls of classes) {
+            const m = /^language-([a-z0-9_#+.-]+)$/i.exec(cls);
+            if (m && m[1].toLowerCase() !== 'text' && m[1].toLowerCase() !== 'plaintext') {
+              codeEl.properties = { ...codeEl.properties, dataLanguage: m[1].toUpperCase() };
+              break;
+            }
+          }
+        }
+      }
+      visit(child);
+    }
+  };
+  return (tree: HastRoot) => visit(tree);
+}
+
+function getHljsThemeCss(colorScheme: ExportStyle['colorScheme']): string {
+  if (colorScheme === 'dark') {
+    return `
+.hljs-keyword, .hljs-selector-tag, .hljs-subst { color: #ff7b72; font-weight: 600; }
+.hljs-string, .hljs-title, .hljs-section, .hljs-attribute, .hljs-literal, .hljs-template-tag, .hljs-template-variable, .hljs-type, .hljs-addition { color: #a5d6ff; }
+.hljs-comment, .hljs-quote, .hljs-deletion, .hljs-meta { color: #8b949e; font-style: italic; }
+.hljs-number { color: #79c0ff; }
+.hljs-variable { color: #ffa657; }
+.hljs-params { color: #e2e8f0; }
+.hljs-built_in, .hljs-class .hljs-title { color: #d2a8ff; }`;
+  }
+  return `
+.hljs-keyword, .hljs-selector-tag, .hljs-subst { color: #d73a49; font-weight: 600; }
+.hljs-string, .hljs-title, .hljs-section, .hljs-attribute, .hljs-literal, .hljs-template-tag, .hljs-template-variable, .hljs-type, .hljs-addition { color: #032f62; }
+.hljs-comment, .hljs-quote, .hljs-deletion, .hljs-meta { color: #6a737d; font-style: italic; }
+.hljs-number { color: #005cc5; }
+.hljs-variable { color: #e36209; }
+.hljs-params { color: #24292e; }
+.hljs-built_in, .hljs-class .hljs-title { color: #6f42c1; }`;
+}
+
+/**
  * Generates full standalone HTML document with embedded CSS, responsive screen styling,
- * print pagination, GFM, syntax highlighting, and strict sanitization.
+ * print pagination, GFM, Mermaid diagrams, MathML formulas, embedded/local images,
+ * syntax highlighting, and strict sanitization.
  */
 export async function buildStandaloneHtml(
   markdown: string,
@@ -267,12 +350,21 @@ export async function buildStandaloneHtml(
   const style = validateExportStyle(opts.style ?? readXmdDocumentTheme(markdown) ?? DEFAULT_EXPORT_STYLE);
   const palette = getExportColorPalette(style.colorScheme);
   const fontStack = getExportFontStack(style.fontFamily);
+  const store = createExportSlotStore();
+  const withMath = hasPotentialMathSyntax(markdown);
 
-  const pipeline = unified()
+  const remarkPipeline = unified()
     .use(remarkParse)
     .use(remarkGfm)
     .use(remarkFrontmatter, ['yaml', 'toml'])
-    .use(remarkDropFrontMatter)
+    .use(remarkDropFrontMatter);
+
+  if (withMath) {
+    remarkPipeline.use(remarkMath);
+  }
+
+  const pipeline = remarkPipeline
+    .use(remarkCjkFriendlyEmphasis)
     .use(remarkCallouts, { lang: opts.lang })
     .use(remarkExportHtmlBreaks)
     .use(remarkXmdLayout)
@@ -281,13 +373,25 @@ export async function buildStandaloneHtml(
     .use(remarkXmdTable)
     .use(remarkXmdReview)
     .use(remarkXmdTypography)
-    .use(remarkRehype)
-    .use(rehypeHighlight)
+    .use(remarkExportRichBlocks, {
+      store,
+      mermaid: {
+        colorScheme: style.colorScheme,
+        renderer: opts.renderMermaid,
+      },
+      enableMath: withMath,
+    })
+    .use(remarkRehype, { allowDangerousHtml: true })
+    .use(rehypeRaw)
+    .use(rehypeHighlight, { detect: false, ignoreMissing: true })
+    .use(rehypePreserveSafeDataImages, store)
     .use(rehypeSanitize, SANITIZE_SCHEMA)
+    .use(rehypeRestoreSafeDataImages, store)
     .use(rehypeXmdTypography)
     .use(rehypeXmdAlignment)
     .use(rehypeXmdParagraph)
-    .use(rehypeXmdTable);
+    .use(rehypeXmdTable)
+    .use(rehypeCodeBlockLabels);
 
   // Slug only when a TOC is requested. It runs after sanitization, so ids are
   // derived from trusted, rendered heading text and are never user-supplied.
@@ -298,7 +402,7 @@ export async function buildStandaloneHtml(
     .use(rehypeStringify)
     .process(markdown);
 
-  const htmlBody = String(processed);
+  const htmlBody = hydrateExportSlots(String(processed), store);
   const safeTitle = escapeHtml(title || 'Markdown Document');
 
   const rawLang = opts.lang?.trim();
@@ -361,42 +465,42 @@ h1, h2, h3, h4, h5, h6 {
   color: #0f172a;
   font-weight: 600;
   line-height: 1.35;
-  margin-top: 28px;
-  margin-bottom: 14px;
+  margin-top: 26px;
+  margin-bottom: 12px;
   break-after: avoid;
   page-break-after: avoid;
 }
 
 h1 {
-  font-size: 24pt;
+  font-size: 23pt;
   border-bottom: 2px solid #e2e8f0;
   padding-bottom: 0.3em;
   margin-top: 0;
-  margin-bottom: 20px;
+  margin-bottom: 18px;
 }
 
 h2 {
-  font-size: 17pt;
+  font-size: 16.5pt;
   border-bottom: 1px solid #e2e8f0;
   padding-bottom: 0.25em;
-  margin-top: 30px;
-  margin-bottom: 14px;
+  margin-top: 28px;
+  margin-bottom: 12px;
 }
 
 h3 {
-  font-size: 14pt;
-  margin-top: 22px;
+  font-size: 13.5pt;
+  margin-top: 20px;
   margin-bottom: 10px;
 }
 
 h4 {
-  font-size: 12.5pt;
-  margin-top: 18px;
+  font-size: 12pt;
+  margin-top: 16px;
   margin-bottom: 8px;
 }
 
 h5 {
-  font-size: 11.5pt;
+  font-size: 11pt;
   margin-top: 14px;
   margin-bottom: 6px;
 }
@@ -410,8 +514,9 @@ h6 {
 
 p {
   margin-top: 0;
-  margin-bottom: 14px;
-  word-break: break-word;
+  margin-bottom: 12px;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 strong, b {
@@ -428,6 +533,39 @@ del, s {
   color: #64748b;
 }
 
+mark {
+  background-color: #fef08a;
+  color: inherit;
+  padding: 0 3px;
+  border-radius: 2px;
+}
+
+kbd {
+  display: inline-block;
+  padding: 1px 6px;
+  font-family: Consolas, "Fira Code", Monaco, monospace;
+  font-size: 0.85em;
+  line-height: 1.4;
+  color: #1e293b;
+  background-color: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-bottom-width: 2px;
+  border-radius: 4px;
+}
+
+details {
+  margin: 14px 0;
+  padding: 10px 14px;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  background-color: #f8fafc;
+}
+
+summary {
+  font-weight: 600;
+  cursor: pointer;
+}
+
 a {
   color: #2563eb;
   text-decoration: underline;
@@ -442,7 +580,7 @@ a:hover {
 ul, ol {
   padding-left: 26px;
   margin-top: 0;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
 }
 
 li {
@@ -473,8 +611,8 @@ li.task-list-item input[type="checkbox"] {
 }
 
 blockquote {
-  margin: 16px 0;
-  padding: 10px 18px;
+  margin: 14px 0;
+  padding: 10px 16px;
   border-left: 4px solid #3b82f6;
   background-color: #f8fafc;
   color: #475569;
@@ -529,10 +667,10 @@ a[data-footnote-backref] { text-decoration: none; margin-left: 4px; }
 
 code {
   font-family: Consolas, "Fira Code", Monaco, "Cascadia Code", "Courier New", monospace;
-  font-size: 0.9em;
+  font-size: 0.88em;
   background-color: #f1f5f9;
   color: #0f172a;
-  padding: 2px 6px;
+  padding: 2px 5px;
   border-radius: 4px;
 }
 
@@ -541,18 +679,18 @@ pre {
   background-color: #f8fafc;
   border: 1px solid #e2e8f0;
   border-radius: 6px;
-  padding: 14px 16px;
-  font-size: 12.5px;
+  padding: 12px 14px;
+  font-size: 12px;
   line-height: 1.55;
   overflow-x: auto;
   white-space: pre-wrap;
-  word-break: break-all;
-  break-inside: avoid;
-  page-break-inside: avoid;
-  margin: 16px 0;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  margin: 14px 0;
 }
 
 pre code {
+  display: block;
   background-color: transparent;
   padding: 0;
   border: none;
@@ -560,33 +698,67 @@ pre code {
   color: inherit;
 }
 
+pre code[data-language]::before {
+  content: attr(data-language);
+  display: block;
+  margin: -12px -14px 10px -14px;
+  padding: 4px 12px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--export-muted);
+  background-color: var(--export-panel);
+  border-bottom: 1px solid var(--export-border);
+  border-radius: 5px 5px 0 0;
+}
+
 /* Syntax Highlighting */
-.hljs-keyword, .hljs-selector-tag, .hljs-subst { color: #d73a49; font-weight: 600; }
-.hljs-string, .hljs-title, .hljs-section, .hljs-attribute, .hljs-literal, .hljs-template-tag, .hljs-template-variable, .hljs-type, .hljs-addition { color: #032f62; }
-.hljs-comment, .hljs-quote, .hljs-deletion, .hljs-meta { color: #6a737d; font-style: italic; }
-.hljs-number { color: #005cc5; }
-.hljs-variable { color: #e36209; }
-.hljs-params { color: #24292e; }
+${getHljsThemeCss(style.colorScheme)}
 
 table {
   width: 100%;
+  max-width: 100%;
   border-collapse: collapse;
-  margin: 18px 0;
+  margin: 16px 0;
+  font-size: 13px;
+  line-height: 1.5;
+  break-inside: auto;
+  page-break-inside: auto;
+}
+
+thead {
+  display: table-header-group;
+}
+
+tr {
   break-inside: avoid;
   page-break-inside: avoid;
-  font-size: 13.5px;
 }
 
 th, td {
   border: 1px solid #cbd5e1;
-  padding: 8px 12px;
+  padding: 7px 10px;
   text-align: left;
+  vertical-align: top;
 }
 
 th {
   background-color: #f1f5f9;
   font-weight: 600;
   color: #0f172a;
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
+
+td {
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+table td code {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: pre-wrap;
 }
 
 tr:nth-child(even) td {
@@ -596,17 +768,59 @@ tr:nth-child(even) td {
 hr {
   border: none;
   border-top: 1px solid #cbd5e1;
-  margin: 24px 0;
+  margin: 22px 0;
 }
 
 img {
   max-width: 100%;
+  max-height: 235mm;
+  width: auto;
   height: auto;
+  object-fit: contain;
   display: block;
-  margin: 16px auto;
+  margin: 14px auto;
   border-radius: 4px;
   break-inside: avoid;
   page-break-inside: avoid;
+}
+
+/* Mermaid diagrams */
+figure.export-mermaid {
+  margin: 16px 0;
+  padding: 12px;
+  border: 1px solid var(--export-border);
+  border-radius: 6px;
+  background-color: var(--export-bg);
+  text-align: center;
+  overflow-x: auto;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+figure.export-mermaid svg {
+  max-width: 100%;
+  max-height: 220mm;
+  height: auto;
+  display: block;
+  margin: 0 auto;
+}
+
+/* MathML equations */
+.export-math-display {
+  margin: 14px 0;
+  text-align: center;
+  overflow-x: auto;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.export-math-inline {
+  display: inline;
+}
+
+math {
+  font-family: "Cambria Math", "STIX Two Math", "Latin Modern Math", "Times New Roman", serif;
+  font-size: 1.05em;
 }
 
 /* ---------------------------------------------------------------------------
@@ -669,6 +883,22 @@ blockquote {
   border-left-color: var(--export-quote-border);
   background-color: var(--export-panel-alt);
   color: var(--export-quote-text);
+}
+
+${
+  style.colorScheme === 'dark'
+    ? `blockquote.md-callout { color: var(--export-text); }
+blockquote.md-callout-note { background-color: rgba(9, 105, 218, 0.16); }
+blockquote.md-callout-note .md-callout-title { color: #58a6ff; }
+blockquote.md-callout-tip { background-color: rgba(26, 127, 55, 0.18); }
+blockquote.md-callout-tip .md-callout-title { color: #3fb950; }
+blockquote.md-callout-important { background-color: rgba(130, 80, 223, 0.18); }
+blockquote.md-callout-important .md-callout-title { color: #a371f7; }
+blockquote.md-callout-warning { background-color: rgba(154, 103, 0, 0.2); }
+blockquote.md-callout-warning .md-callout-title { color: #d29922; }
+blockquote.md-callout-caution { background-color: rgba(207, 34, 46, 0.18); }
+blockquote.md-callout-caution .md-callout-title { color: #f85149; }`
+    : ''
 }
 
 section.footnotes {
@@ -797,17 +1027,23 @@ hr {
 
 @page {
   size: A4 portrait;
-  margin: 20mm 15mm 20mm 15mm;
+  margin: 18mm 14mm 18mm 14mm;
 }
 
 @media print {
-  table[data-xmd-repeat-header] {
+  table {
     break-inside: auto;
     page-break-inside: auto;
   }
+  thead {
+    display: table-header-group;
+  }
   table[data-xmd-repeat-header="true"] thead { display: table-header-group; }
   table[data-xmd-repeat-header="false"] thead { display: table-row-group; }
-  table[data-xmd-repeat-header] tr { break-inside: avoid; }
+  tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
   .xmd-page-break {
     break-after: page;
     page-break-after: always;
@@ -861,8 +1097,6 @@ ${htmlBody}
 
 /**
  * Converts Markdown content to a standalone HTML file and saves to targetPath.
- * Note: Relative images in the document are referenced via base URL or relative paths,
- * not embedded as bundled files.
  */
 export async function exportMarkdownToHtml(
   markdown: string,

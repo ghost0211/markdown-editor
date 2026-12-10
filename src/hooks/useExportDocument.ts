@@ -60,7 +60,8 @@ export function useExportDocument(
         activeTab.content,
         activeTab.title,
         language,
-        style
+        style,
+        { sourceFilePath: activeTab.filePath || undefined }
       );
       await writeBinaryFile(targetPath, docxBytes);
 
@@ -214,7 +215,12 @@ export function useExportDocument(
     try {
       const { buildRichTextHtml, copyHtmlToClipboard } = await import('@/lib/export/richText');
       const { stripXmdReviews } = await import('@/lib/xmdReview');
-      const html = await buildRichTextHtml(activeTab.content, language);
+      const resolveImage = activeTab.filePath
+        ? await (
+            await import('@/lib/export/embedImages')
+          ).createLocalImageResolver(activeTab.filePath)
+        : undefined;
+      const html = await buildRichTextHtml(activeTab.content, language, { resolveImage });
       await copyHtmlToClipboard(html, stripXmdReviews(activeTab.content));
       showToast(t('toasts.richTextCopied'), 'success', 3000);
     } catch (err: unknown) {
