@@ -349,12 +349,8 @@ pub fn show_in_folder(path: String) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        let norm_path = trimmed.replace('/', "\\");
-        let cmd_res = std::process::Command::new("explorer")
-            .arg(format!("/select,{}", norm_path))
-            .spawn();
-        match cmd_res {
-            Ok(_) => Ok(()),
+        match opener::reveal(p) {
+            Ok(()) => Ok(()),
             Err(e) => {
                 if let Some(parent) = p.parent() {
                     opener::open(parent).map_err(|oe| format!("打开所在文件夹失败: {} ({})", e, oe))
